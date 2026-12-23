@@ -62,7 +62,7 @@ func TestClientQueryGemini(t *testing.T) {
 
 	client := NewClient(2 * time.Second)
 	cmd, prov, err := client.Query(context.Background(), []ProviderConfig{
-		{Name: "gemini", APIKey: "gem-key", BaseURL: srv.URL, Model: "gemini-2.5-flash-lite"},
+		{Name: "gemini", APIKey: "gem-key", BaseURL: srv.URL, Model: "gemini-3.5-flash-lite"},
 	}, "sys", "user")
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)

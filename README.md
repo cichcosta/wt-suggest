@@ -96,7 +96,7 @@ wt-suggest key set openrouter
 | :--- | :--- | :--- |
 | `WT_GROQ_MODEL` | `llama-3.3-70b-versatile` | Model used for `next` on Groq |
 | `WT_GROQ_FAST_MODEL` | `llama-3.1-8b-instant` | Ultra-fast model used for `complete` on Groq |
-| `WT_GEMINI_MODEL` | `gemini-2.5-flash-lite` | Model used on Google Gemini |
+| `WT_GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model used on Google Gemini |
 | `WT_OPENROUTER_MODEL` | `qwen/qwen-2.5-coder-32b-instruct:free` | Model used on OpenRouter |
 | `WT_SUGGEST_DEBOUNCE` | `0.35` | Debounce delay (seconds) before inline parameter AI fires |
 | `WT_ALLOW_VPN` | `0` | Set to `1` (or run `wt-vpn-allow on`) to override VPN auto-pause |

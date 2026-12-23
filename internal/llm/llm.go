@@ -49,7 +49,7 @@ func DefaultProviders(lookup func(string) string, fastMode bool) []ProviderConfi
 	}
 
 	if k := lookup("gemini"); k != "" {
-		model := envOr("WT_GEMINI_MODEL", "gemini-2.5-flash-lite")
+		model := envOr("WT_GEMINI_MODEL", "gemini-3.5-flash-lite")
 		list = append(list, ProviderConfig{
 			Name:    "gemini",
 			APIKey:  k,
@@ -172,6 +172,9 @@ func (c *Client) callGemini(ctx context.Context, p ProviderConfig, systemPrompt,
 		"generationConfig": map[string]any{
 			"temperature":     0.1,
 			"maxOutputTokens": 128,
+			"thinkingConfig": map[string]any{
+				"thinkingLevel": "minimal",
+			},
 		},
 	}
 	body, err := json.Marshal(payload)
