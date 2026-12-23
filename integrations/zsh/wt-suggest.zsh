@@ -1,0 +1,307 @@
+# integrations/zsh/wt-suggest.zsh
+# Zero-RAM Warp-style automatic Next Command + inline parameter ghost-text for WezTerm + Zsh.
+# UX: suggestions appear automatically in gray ghost-text -> Right Arrow accepts line, Alt+Right accepts next word.
+
+[[ -o interactive ]] || return 0
+command -v wt-suggest >/dev/null 2>&1 || return 0
+
+typeset -g _WT_RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/wt-suggest"
+mkdir -p "$_WT_RUN_DIR" 2>/dev/null && chmod 700 "$_WT_RUN_DIR" 2>/dev/null || true
+
+typeset -g _WT_LAST_CMD=""
+typeset -g _WT_RAN_CMD=0
+typeset -g _WT_GHOST_NEXT=""
+typeset -g _WT_GHOST_AI=""
+typeset -g _WT_LAST_BUF=""
+typeset -g _WT_DEBOUNCE_FD=""
+typeset -g _WT_DEBOUNCE_PID=""
+typeset -g _WT_DEBOUNCE_BUF=""
+typeset -g WT_SUGGEST_DEBOUNCE="${WT_SUGGEST_DEBOUNCE:-0.35}"
+typeset -g WT_SUGGEST_ENABLED="${WT_SUGGEST_ENABLED:-1}"
+
+# Remove only our own region_highlight entries (preserves fast-syntax-highlighting)
+_wt_clear_highlight() {
+    region_highlight=(${region_highlight:#*memo=wt-suggest*})
+}
+
+_wt_apply_ghost() {
+    local text="$1"
+    _wt_clear_highlight
+    if [[ -n "$text" ]]; then
+        POSTDISPLAY="$text"
+        local start=${#BUFFER}
+        local end=$(( start + ${#text} ))
+        region_highlight+=("${start} ${end} fg=8 memo=wt-suggest")
+    else
+        POSTDISPLAY=""
+    fi
+}
+
+_wt_cancel_debounce() {
+    if [[ -n "$_WT_DEBOUNCE_FD" ]]; then
+        zle -F "$_WT_DEBOUNCE_FD" 2>/dev/null || true
+        exec {_WT_DEBOUNCE_FD}<&- 2>/dev/null || true
+        _WT_DEBOUNCE_FD=""
+    fi
+    if [[ -n "$_WT_DEBOUNCE_PID" ]]; then
+        kill "$_WT_DEBOUNCE_PID" 2>/dev/null || true
+        _WT_DEBOUNCE_PID=""
+    fi
+    _WT_DEBOUNCE_BUF=""
+}
+
+# 1. Emit OSC 1337 user-var to WezTerm on precmd (0 ms blocking)
+_wt_preexec() {
+    _wt_cancel_debounce
+    _WT_GHOST_NEXT=""
+    _WT_GHOST_AI=""
+    _WT_LAST_BUF=""
+    _WT_LAST_CMD="$1"
+    _WT_RAN_CMD=1
+}
+
+_wt_precmd() {
+    local ec=$?
+    _wt_cancel_debounce
+    _WT_GHOST_NEXT=""
+    _WT_GHOST_AI=""
+    _WT_LAST_BUF=""
+
+    if (( _WT_RAN_CMD )) && [[ "$WT_SUGGEST_ENABLED" == "1" ]] && [[ -n "${WEZTERM_PANE:-}" ]]; then
+        # Single-line compact payload: "<pid>|<exit_code>|<cmd>" (truncate cmd to 240 chars)
+        local cmd_clean="${_WT_LAST_CMD//$'\n'/ }"
+        cmd_clean="${cmd_clean:0:240}"
+        local payload
+        payload="$(printf '%s|%s|%s' "$$" "$ec" "$cmd_clean" | base64 | tr -d '\r\n')"
+        printf '\033]1337;SetUserVar=wt_done=%s\007' "$payload"
+    fi
+    _WT_RAN_CMD=0
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec _wt_preexec
+add-zsh-hook precmd _wt_precmd
+
+# 2. Receive async Next Command from wt-suggest via SIGUSR2 (paints ghost-text on empty prompt)
+TRAPUSR2() {
+    local f="$_WT_RUN_DIR/next-$$.txt"
+    [[ -r "$f" ]] || return 0
+    local suggestion=""
+    IFS= read -r suggestion < "$f"
+    rm -f "$f" 2>/dev/null || true
+
+    [[ "$WT_SUGGEST_ENABLED" == "1" ]] || return 0
+    [[ -o zle ]] || return 0
+    # Guard: only paint Next Command if user has not started typing yet
+    if [[ -z "$BUFFER" && -n "$suggestion" ]]; then
+        _WT_GHOST_NEXT="$suggestion"
+        _WT_GHOST_AI=""
+        _wt_apply_ghost "$suggestion"
+        zle -R
+    fi
+}
+
+# 3. Async zle -F callback for debounced inline parameter/flag completion
+_wt_complete_cb() {
+    local fd="$1"
+    local full_cmd=""
+    IFS= read -r full_cmd <&"$fd" || true
+
+    zle -F "$fd" 2>/dev/null || true
+    exec {fd}<&- 2>/dev/null || true
+    _WT_DEBOUNCE_FD=""
+    _WT_DEBOUNCE_PID=""
+
+    local expected="$_WT_DEBOUNCE_BUF"
+    _WT_DEBOUNCE_BUF=""
+
+    # Guard: buffer must match what we requested, cursor at end, and no local suggestion active
+    if [[ -n "$full_cmd" && -n "$BUFFER" && "$BUFFER" == "$expected" && -z "$POSTDISPLAY" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+        if [[ "$full_cmd" == "$BUFFER"* && "${#full_cmd}" -gt "${#BUFFER}" ]]; then
+            local suffix="${full_cmd#"$BUFFER"}"
+            _WT_GHOST_AI="$suffix"
+            _wt_apply_ghost "$suffix"
+            zle -R
+        fi
+    fi
+}
+
+# 4. ZLE redraw hook: keeps ghost-text synced with typing and schedules 350ms debounce when local history has no match
+_wt_line_pre_redraw() {
+    [[ "$WT_SUGGEST_ENABLED" == "1" ]] || return 0
+
+    # If user is typing over a Next Command ghost-text: keep matching prefix or dismiss cleanly
+    if [[ -n "$_WT_GHOST_NEXT" && -n "$BUFFER" ]]; then
+        if [[ "$_WT_GHOST_NEXT" == "$BUFFER"* && "${#_WT_GHOST_NEXT}" -gt "${#BUFFER}" ]]; then
+            local rem="${_WT_GHOST_NEXT#"$BUFFER"}"
+            _wt_apply_ghost "$rem"
+            _WT_LAST_BUF="$BUFFER"
+            return 0
+        else
+            _WT_GHOST_NEXT=""
+            _wt_clear_highlight
+            # Clear stale POSTDISPLAY only if zsh-autosuggestions has not replaced it
+            if [[ -n "$POSTDISPLAY" && -z "${_ZSH_AUTOSUGGEST_LAST_SUGGESTION:-}" ]]; then
+                POSTDISPLAY=""
+            fi
+        fi
+    fi
+
+    # Skip if buffer did not change since last redraw
+    [[ "$BUFFER" == "$_WT_LAST_BUF" ]] && return 0
+    _WT_LAST_BUF="$BUFFER"
+
+    _wt_cancel_debounce
+    if [[ -n "$_WT_GHOST_AI" ]]; then
+        _WT_GHOST_AI=""
+        _wt_clear_highlight
+        POSTDISPLAY=""
+    fi
+
+    # Debounced inline AI parameter completion ONLY when:
+    #   - buffer has >= 3 chars
+    #   - cursor is at end of line
+    #   - zsh-autosuggestions / atuin did NOT already supply a local suggestion (POSTDISPLAY is empty)
+    if (( ${#BUFFER} >= 3 )) && (( CURSOR == ${#BUFFER} )) && [[ -z "$POSTDISPLAY" && -z "$_WT_GHOST_NEXT" ]]; then
+        local req_buf="$BUFFER"
+        local req_cwd="$PWD"
+        local req_pane="${WEZTERM_PANE:-0}"
+        _WT_DEBOUNCE_BUF="$req_buf"
+
+        local fd
+        exec {fd}< <(
+            sleep "$WT_SUGGEST_DEBOUNCE"
+            wt-suggest complete --buffer "$req_buf" --cwd "$req_cwd" --pane "$req_pane" 2>/dev/null
+        )
+        _WT_DEBOUNCE_FD="$fd"
+        _WT_DEBOUNCE_PID=$!
+        zle -F "$fd" _wt_complete_cb
+    fi
+}
+
+autoload -Uz add-zle-hook-widget
+add-zle-hook-widget line-pre-redraw _wt_line_pre_redraw
+
+# 5. Seamless Right Arrow / End / Alt+Right acceptance (coexists cleanly with zsh-autosuggestions)
+_wt_accept_full_or_forward() {
+    if [[ -n "$_WT_GHOST_NEXT" && -z "$BUFFER" ]]; then
+        BUFFER="$_WT_GHOST_NEXT"
+        CURSOR=${#BUFFER}
+        _WT_GHOST_NEXT=""
+        _wt_clear_highlight
+        POSTDISPLAY=""
+        _WT_LAST_BUF="$BUFFER"
+        return 0
+    fi
+    if [[ -n "$_WT_GHOST_NEXT" && -n "$BUFFER" && "$_WT_GHOST_NEXT" == "$BUFFER"* ]]; then
+        BUFFER="$_WT_GHOST_NEXT"
+        CURSOR=${#BUFFER}
+        _WT_GHOST_NEXT=""
+        _wt_clear_highlight
+        POSTDISPLAY=""
+        _WT_LAST_BUF="$BUFFER"
+        return 0
+    fi
+    if [[ -n "$_WT_GHOST_AI" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+        BUFFER+="$_WT_GHOST_AI"
+        CURSOR=${#BUFFER}
+        _WT_GHOST_AI=""
+        _wt_clear_highlight
+        POSTDISPLAY=""
+        _WT_LAST_BUF="$BUFFER"
+        return 0
+    fi
+    if (( $+functions[_zsh_autosuggest_accept] )) && [[ -n "$POSTDISPLAY" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+        zle autosuggest-accept
+        return 0
+    fi
+    zle .forward-char
+}
+
+_wt_accept_word_or_forward() {
+    local src=""
+    if [[ -n "$_WT_GHOST_NEXT" && -z "$BUFFER" ]]; then
+        src="$_WT_GHOST_NEXT"
+    elif [[ -n "$_WT_GHOST_NEXT" && -n "$BUFFER" && "$_WT_GHOST_NEXT" == "$BUFFER"* ]]; then
+        src="${_WT_GHOST_NEXT#"$BUFFER"}"
+    elif [[ -n "$_WT_GHOST_AI" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+        src="$_WT_GHOST_AI"
+    fi
+
+    if [[ -n "$src" ]]; then
+        # Grab leading whitespace + next non-space token
+        local token=""
+        if [[ "$src" =~ '^([[:space:]]*[^[:space:]]+)' ]]; then
+            token="${match[1]}"
+        else
+            token="$src"
+        fi
+        BUFFER+="$token"
+        CURSOR=${#BUFFER}
+        local rem="${src#"$token"}"
+        if [[ -n "$_WT_GHOST_NEXT" ]]; then
+            [[ -n "$rem" ]] || _WT_GHOST_NEXT=""
+        else
+            _WT_GHOST_AI="$rem"
+        fi
+        _wt_apply_ghost "$rem"
+        _WT_LAST_BUF="$BUFFER"
+        return 0
+    fi
+
+    if (( $+functions[_zsh_autosuggest_partial_accept] )) && [[ -n "$POSTDISPLAY" && "$CURSOR" -eq "${#BUFFER}" ]]; then
+        zle forward-word
+        return 0
+    fi
+    zle .forward-word
+}
+
+zle -N _wt_accept_full_or_forward
+zle -N _wt_accept_word_or_forward
+
+# Bind Right Arrow (application & normal CSI modes), End, and Alt+Right
+bindkey '^[[C'  _wt_accept_full_or_forward
+bindkey '^[OC'  _wt_accept_full_or_forward
+bindkey '^[[F'  _wt_accept_full_or_forward
+bindkey '^[OF'  _wt_accept_full_or_forward
+bindkey '^[[1;3C' _wt_accept_word_or_forward
+bindkey '^[f'     _wt_accept_word_or_forward
+
+# 6. Cleanup per-PID transient file on shell exit
+_wt_zshexit() {
+    _wt_cancel_debounce
+    rm -f "$_WT_RUN_DIR/next-$$.txt" 2>/dev/null || true
+}
+add-zsh-hook zshexit _wt_zshexit
+
+# 7. User convenience helpers
+wt-vpn-allow() {
+    case "${1:-status}" in
+        on|1|true)
+            export WT_ALLOW_VPN=1
+            echo "[wt-suggest] Cloud suggestions allowed while on VPN in this shell (secret redaction stays active)."
+            ;;
+        off|0|false)
+            unset WT_ALLOW_VPN
+            echo "[wt-suggest] Cloud suggestions paused automatically whenever VPN is active (default)."
+            ;;
+        *)
+            echo "WT_ALLOW_VPN=${WT_ALLOW_VPN:-0} (use: wt-vpn-allow on|off)"
+            ;;
+    esac
+}
+
+wt-toggle() {
+    if [[ "$WT_SUGGEST_ENABLED" == "1" ]]; then
+        export WT_SUGGEST_ENABLED=0
+        _wt_cancel_debounce
+        _WT_GHOST_NEXT=""
+        _WT_GHOST_AI=""
+        _wt_clear_highlight
+        POSTDISPLAY=""
+        echo "[wt-suggest] Disabled in this shell."
+    else
+        export WT_SUGGEST_ENABLED=1
+        echo "[wt-suggest] Enabled in this shell."
+    fi
+}
