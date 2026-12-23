@@ -16,8 +16,11 @@ function M.setup(opts)
             return
         end
 
-        -- Payload format sent by Zsh precmd: "<zsh_pid>|<exit_code>|<last_cmd>"
-        local pid, exit_code, last_cmd = value:match('^(%d+)|(-?%d+)|(.*)$')
+        -- Payload format sent by Zsh precmd: "<zsh_pid>|<exit_code>|<seq>|<last_cmd>"
+        local pid, exit_code, _seq, last_cmd = value:match('^(%d+)|(-?%d+)|(%d+)|(.*)$')
+        if not pid then
+            pid, exit_code, last_cmd = value:match('^(%d+)|(-?%d+)|(.*)$')
+        end
         if not pid then
             return
         end

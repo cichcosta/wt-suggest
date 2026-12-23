@@ -5,6 +5,8 @@
 [[ -o interactive ]] || return 0
 command -v wt-suggest >/dev/null 2>&1 || return 0
 
+zmodload zsh/system 2>/dev/null || true
+
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     typeset -g _WT_RUN_DIR="${XDG_RUNTIME_DIR}/wt-suggest"
 elif [[ -d "/run/user/${UID}" ]]; then
@@ -16,6 +18,7 @@ mkdir -p "$_WT_RUN_DIR" 2>/dev/null && chmod 700 "$_WT_RUN_DIR" 2>/dev/null || t
 
 typeset -g _WT_LAST_CMD=""
 typeset -g _WT_RAN_CMD=0
+typeset -g _WT_SEQ=0
 typeset -g _WT_GHOST_NEXT=""
 typeset -g _WT_GHOST_AI=""
 typeset -g _WT_PENDING_NEXT=""
@@ -23,9 +26,9 @@ typeset -g _WT_PENDING_AI=""
 typeset -g _WT_PENDING_AI_BUF=""
 typeset -g _WT_LAST_BUF=""
 typeset -g _WT_DEBOUNCE_FD=""
-typeset -g _WT_DEBOUNCE_PID=""
 typeset -g _WT_DEBOUNCE_BUF=""
-typeset -g WT_SUGGEST_DEBOUNCE="${WT_SUGGEST_DEBOUNCE:-0.35}"
+typeset -g _WT_PIDFILE="$_WT_RUN_DIR/debounce-$$.pid"
+typeset -g WT_SUGGEST_DEBOUNCE_MS="${WT_SUGGEST_DEBOUNCE_MS:-350}"
 typeset -g WT_SUGGEST_ENABLED="${WT_SUGGEST_ENABLED:-1}"
 
 # Must ONLY be called inside a ZLE widget context (where POSTDISPLAY & region_highlight are writable)
@@ -52,9 +55,13 @@ _wt_cancel_debounce() {
         exec {_WT_DEBOUNCE_FD}<&- 2>/dev/null || true
         _WT_DEBOUNCE_FD=""
     fi
-    if [[ -n "$_WT_DEBOUNCE_PID" ]]; then
-        kill "$_WT_DEBOUNCE_PID" 2>/dev/null || true
-        _WT_DEBOUNCE_PID=""
+    if [[ -r "$_WT_PIDFILE" ]]; then
+        local old_pid=""
+        IFS= read -r old_pid < "$_WT_PIDFILE" 2>/dev/null || true
+        rm -f "$_WT_PIDFILE" 2>/dev/null || true
+        if [[ "$old_pid" == <-> && "$old_pid" -gt 1 && "$old_pid" -ne "$$" ]]; then
+            kill -TERM "$old_pid" 2>/dev/null || true
+        fi
     fi
     _WT_DEBOUNCE_BUF=""
 }
@@ -81,10 +88,11 @@ _wt_precmd() {
     _WT_LAST_BUF=""
 
     if (( _WT_RAN_CMD )) && [[ "$WT_SUGGEST_ENABLED" == "1" ]] && [[ -n "${WEZTERM_PANE:-}" ]]; then
+        (( _WT_SEQ++ ))
         local cmd_clean="${_WT_LAST_CMD//$'\n'/ }"
         cmd_clean="${cmd_clean:0:240}"
         local payload
-        payload="$(printf '%s|%s|%s' "$$" "$ec" "$cmd_clean" | base64 | tr -d '\r\n')"
+        payload="$(printf '%s|%s|%s|%s' "$$" "$ec" "$_WT_SEQ" "$cmd_clean" | base64 | tr -d '\r\n')"
         printf '\033]1337;SetUserVar=wt_done=%s\007' "$payload"
     fi
     _WT_RAN_CMD=0
@@ -150,7 +158,7 @@ _wt_complete_cb() {
     zle -F "$fd" 2>/dev/null || true
     exec {fd}<&- 2>/dev/null || true
     _WT_DEBOUNCE_FD=""
-    _WT_DEBOUNCE_PID=""
+    rm -f "$_WT_PIDFILE" 2>/dev/null || true
 
     local expected="$_WT_DEBOUNCE_BUF"
     _WT_DEBOUNCE_BUF=""
@@ -162,7 +170,7 @@ _wt_complete_cb() {
     fi
 }
 
-# 4. ZLE redraw hook: keeps ghost-text synced with typing and schedules 350ms debounce when local history has no match
+# 4. ZLE redraw hook: keeps ghost-text synced with typing and schedules debounced AI completion
 _wt_line_pre_redraw() {
     [[ "$WT_SUGGEST_ENABLED" == "1" ]] || return 0
 
@@ -218,11 +226,9 @@ _wt_line_pre_redraw() {
 
         local fd
         exec {fd}< <(
-            sleep "$WT_SUGGEST_DEBOUNCE"
-            wt-suggest complete --buffer "$req_buf" --cwd "$req_cwd" --pane "$req_pane" 2>/dev/null
+            exec wt-suggest complete --delay "$WT_SUGGEST_DEBOUNCE_MS" --pidfile "$_WT_PIDFILE" --buffer "$req_buf" --cwd "$req_cwd" --pane "$req_pane" 2>/dev/null
         )
         _WT_DEBOUNCE_FD="$fd"
-        _WT_DEBOUNCE_PID=$!
         zle -F "$fd" _wt_complete_cb
     fi
 }
@@ -313,10 +319,10 @@ bindkey '^[OF'  _wt_accept_full_or_forward
 bindkey '^[[1;3C' _wt_accept_word_or_forward
 bindkey '^[f'     _wt_accept_word_or_forward
 
-# 6. Cleanup per-PID transient file on shell exit
+# 6. Cleanup per-PID transient files on shell exit
 _wt_zshexit() {
     _wt_cancel_debounce
-    rm -f "$_WT_RUN_DIR/next-$$.txt" 2>/dev/null || true
+    rm -f "$_WT_RUN_DIR/next-$$.txt" "$_WT_PIDFILE" 2>/dev/null || true
 }
 add-zsh-hook zshexit _wt_zshexit
 

@@ -42,29 +42,27 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for sequence diagrams and inter
 
 ## Installation
 
-### 1. Build and install binary
+### Quick Install (1 command)
+```bash
+curl -fsSL https://raw.githubusercontent.com/cichcosta/wt-suggest/main/install.sh | bash
+```
+
+Uninstall cleanly:
+```bash
+curl -fsSL https://raw.githubusercontent.com/cichcosta/wt-suggest/main/install.sh | bash -s -- --uninstall
+```
+
+### Manual Installation
+1. Build and install binary:
 ```bash
 git clone git@github.com:cichcosta/wt-suggest.git
 cd wt-suggest
 make install   # installs ~/.local/bin/wt-suggest
 ```
+2. Copy `integrations/wezterm/wt-suggest.lua` to `~/.config/wezterm/wt-suggest.lua` and add `require('wt-suggest').setup()` to `wezterm.lua`.
+3. Source `integrations/zsh/wt-suggest.zsh` after `zsh-autosuggestions` and `atuin`.
 
-### 2. Wire WezTerm (`~/.config/wezterm/wezterm.lua`)
-Copy `integrations/wezterm/wt-suggest.lua` to `~/.config/wezterm/wt-suggest.lua` and add:
-
-```lua
-local wt_suggest = require 'wt-suggest'
-wt_suggest.setup()
-```
-
-### 3. Wire Zsh (`~/.zsh/conf.d/55-wt-suggest.zsh` or `~/.zshrc`)
-Load **after** `zsh-autosuggestions` and `atuin`:
-
-```zsh
-source /path/to/wt-suggest/integrations/zsh/wt-suggest.zsh
-```
-
-### 4. Store an API key securely in GNOME Keyring
+### Set an API key (encrypted in GNOME Keyring)
 ```bash
 wt-suggest key set groq      # free & fastest (console.groq.com/keys)
 # or

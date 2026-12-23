@@ -220,8 +220,30 @@ func cmdComplete(args []string) error {
 	buffer := fs.String("buffer", "", "Current Zsh input buffer")
 	cwd := fs.String("cwd", "", "Current working directory")
 	pane := fs.String("pane", "0", "WezTerm pane ID")
+	delayMs := fs.Int("delay", 0, "Debounce delay in milliseconds before querying")
+	pidFile := fs.String("pidfile", "", "Optional debounce PID file (cancels prior pending worker)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	myPID := strconv.Itoa(os.Getpid())
+	if *pidFile != "" {
+		if oldBytes, err := os.ReadFile(*pidFile); err == nil {
+			if oldPID, err := strconv.Atoi(strings.TrimSpace(string(oldBytes))); err == nil && oldPID > 1 && oldPID != os.Getpid() {
+				_ = syscall.Kill(oldPID, syscall.SIGTERM)
+			}
+		}
+		_ = os.WriteFile(*pidFile, []byte(myPID), 0o600)
+	}
+
+	if *delayMs > 0 {
+		time.Sleep(time.Duration(*delayMs) * time.Millisecond)
+		// Abort immediately if a newer keystroke superseded us while sleeping.
+		if *pidFile != "" {
+			if curBytes, err := os.ReadFile(*pidFile); err == nil && strings.TrimSpace(string(curBytes)) != myPID {
+				return nil
+			}
+		}
 	}
 
 	buf := *buffer
