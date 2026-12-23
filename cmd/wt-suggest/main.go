@@ -185,8 +185,8 @@ func cmdNext(args []string) error {
 		*cwd, *lastCmd, *exitCode, sanitized,
 	)
 
-	client := llm.NewClient(4 * time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	client := llm.NewClient(6 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6500*time.Millisecond)
 	defer cancel()
 
 	suggestion, _, err := client.Query(ctx, providers, sysPrompt, userPrompt)
@@ -200,15 +200,23 @@ func cmdNext(args []string) error {
 	}
 
 	if *pid > 1 {
-		outPath := filepath.Join(runDir, fmt.Sprintf("next-%d.txt", *pid))
-		tmpPath := outPath + ".tmp"
-		if err := os.WriteFile(tmpPath, []byte(suggestion+"\n"), 0o600); err != nil {
-			return err
+		fifoPath := filepath.Join(runDir, fmt.Sprintf("next-%d.fifo", *pid))
+		// Open non-blocking write end of shell's permanent FIFO (instant zle -F wakeup, never blocks)
+		if f, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0o600); err == nil {
+			_, _ = f.WriteString(suggestion + "\n")
+			_ = f.Close()
+		} else {
+			// Fallback to file + SIGUSR2 if FIFO is not present
+			outPath := filepath.Join(runDir, fmt.Sprintf("next-%d.txt", *pid))
+			tmpPath := outPath + ".tmp"
+			if err := os.WriteFile(tmpPath, []byte(suggestion+"\n"), 0o600); err != nil {
+				return err
+			}
+			if err := os.Rename(tmpPath, outPath); err != nil {
+				return err
+			}
+			_ = syscall.Kill(*pid, syscall.SIGUSR2)
 		}
-		if err := os.Rename(tmpPath, outPath); err != nil {
-			return err
-		}
-		_ = syscall.Kill(*pid, syscall.SIGUSR2)
 	} else {
 		fmt.Println(suggestion)
 	}
@@ -294,8 +302,8 @@ func cmdComplete(args []string) error {
 		*cwd, listDirShort(*cwd, 35), screenSnippet, buf,
 	)
 
-	client := llm.NewClient(3 * time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	client := llm.NewClient(5 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5500*time.Millisecond)
 	defer cancel()
 
 	cmd, _, err := client.Query(ctx, providers, sysPrompt, userPrompt)

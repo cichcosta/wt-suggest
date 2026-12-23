@@ -20,7 +20,7 @@ sequenceDiagram
     Go->>Go: Local filter + VPN check + ANSI strip + secret redaction
     Go->>LLM: HTTPS POST (timeout 4s, key from GNOME Keyring)
     LLM-->>Go: Single-line next command (or NONE)
-    Go->>Zsh: Write $XDG_RUNTIME_DIR/wt-suggest/next-<pid>.txt + SIGUSR2
+    Go->>Zsh: Write to $XDG_RUNTIME_DIR/wt-suggest/next-<pid>.fifo (O_NONBLOCK -> zle -F)
     Zsh->>User: Render gray ghost-text in POSTDISPLAY (only if BUFFER is empty)
     User->>Zsh: Right Arrow -> accepts line into BUFFER
 ```

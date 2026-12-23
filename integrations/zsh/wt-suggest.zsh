@@ -5,8 +5,6 @@
 [[ -o interactive ]] || return 0
 command -v wt-suggest >/dev/null 2>&1 || return 0
 
-zmodload zsh/system 2>/dev/null || true
-
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     typeset -g _WT_RUN_DIR="${XDG_RUNTIME_DIR}/wt-suggest"
 elif [[ -d "/run/user/${UID}" ]]; then
@@ -27,8 +25,10 @@ typeset -g _WT_PENDING_AI_BUF=""
 typeset -g _WT_LAST_BUF=""
 typeset -g _WT_DEBOUNCE_FD=""
 typeset -g _WT_DEBOUNCE_BUF=""
+typeset -g _WT_NEXT_FIFO="$_WT_RUN_DIR/next-$$.fifo"
+typeset -g _WT_NEXT_FD=""
 typeset -g _WT_PIDFILE="$_WT_RUN_DIR/debounce-$$.pid"
-typeset -g WT_SUGGEST_DEBOUNCE_MS="${WT_SUGGEST_DEBOUNCE_MS:-350}"
+typeset -g WT_SUGGEST_DEBOUNCE_MS="${WT_SUGGEST_DEBOUNCE_MS:-250}"
 typeset -g WT_SUGGEST_ENABLED="${WT_SUGGEST_ENABLED:-1}"
 
 # Must ONLY be called inside a ZLE widget context (where POSTDISPLAY & region_highlight are writable)
@@ -52,7 +52,7 @@ _wt_apply_ghost() {
 _wt_cancel_debounce() {
     if [[ -n "$_WT_DEBOUNCE_FD" ]]; then
         zle -F "$_WT_DEBOUNCE_FD" 2>/dev/null || true
-        exec {_WT_DEBOUNCE_FD}<&- 2>/dev/null || true
+        { exec {_WT_DEBOUNCE_FD}<&-; } 2>/dev/null || true
         _WT_DEBOUNCE_FD=""
     fi
     if [[ -r "$_WT_PIDFILE" ]]; then
@@ -102,7 +102,7 @@ autoload -Uz add-zsh-hook
 add-zsh-hook preexec _wt_preexec
 add-zsh-hook precmd _wt_precmd
 
-# 2. ZLE widget to safely paint Next Command ghost-text (invoked from TRAPUSR2)
+# 2. Permanent per-shell FIFO + zle -F for instant Next Command delivery (100% reliable ZLE wakeup)
 _wt_render_next() {
     local suggestion="$_WT_PENDING_NEXT"
     _WT_PENDING_NEXT=""
@@ -116,13 +116,10 @@ _wt_render_next() {
 }
 zle -N _wt_render_next
 
-TRAPUSR2() {
-    local f="$_WT_RUN_DIR/next-$$.txt"
-    [[ -r "$f" ]] || return 0
+_wt_next_fifo_cb() {
+    local fd="$1"
     local suggestion=""
-    IFS= read -r suggestion < "$f"
-    rm -f "$f" 2>/dev/null || true
-
+    IFS= read -r suggestion <&"$fd" || return 0
     [[ "$WT_SUGGEST_ENABLED" == "1" ]] || return 0
     [[ -n "$suggestion" ]] || return 0
     if [[ -o zle ]]; then
@@ -130,6 +127,17 @@ TRAPUSR2() {
         zle _wt_render_next
     fi
 }
+
+_wt_init_next_fifo() {
+    rm -f "$_WT_NEXT_FIFO" 2>/dev/null || true
+    if mkfifo -m 600 "$_WT_NEXT_FIFO" 2>/dev/null; then
+        { exec {_WT_NEXT_FD}<>"$_WT_NEXT_FIFO"; } 2>/dev/null || _WT_NEXT_FD=""
+        if [[ -n "$_WT_NEXT_FD" ]]; then
+            zle -F "$_WT_NEXT_FD" _wt_next_fifo_cb
+        fi
+    fi
+}
+_wt_init_next_fifo
 
 # 3. ZLE widget + zle -F callback for debounced inline parameter/flag completion
 _wt_render_ai() {
@@ -156,7 +164,7 @@ _wt_complete_cb() {
     IFS= read -r full_cmd <&"$fd" || true
 
     zle -F "$fd" 2>/dev/null || true
-    exec {fd}<&- 2>/dev/null || true
+    { exec {fd}<&-; } 2>/dev/null || true
     _WT_DEBOUNCE_FD=""
     rm -f "$_WT_PIDFILE" 2>/dev/null || true
 
@@ -322,7 +330,11 @@ bindkey '^[f'     _wt_accept_word_or_forward
 # 6. Cleanup per-PID transient files on shell exit
 _wt_zshexit() {
     _wt_cancel_debounce
-    rm -f "$_WT_RUN_DIR/next-$$.txt" "$_WT_PIDFILE" 2>/dev/null || true
+    if [[ -n "$_WT_NEXT_FD" ]]; then
+        zle -F "$_WT_NEXT_FD" 2>/dev/null || true
+        { exec {_WT_NEXT_FD}<&-; } 2>/dev/null || true
+    fi
+    rm -f "$_WT_NEXT_FIFO" "$_WT_RUN_DIR/next-$$.txt" "$_WT_PIDFILE" 2>/dev/null || true
 }
 add-zsh-hook zshexit _wt_zshexit
 
