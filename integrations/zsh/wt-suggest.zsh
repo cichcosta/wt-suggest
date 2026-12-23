@@ -88,6 +88,7 @@ _wt_precmd() {
     _WT_LAST_BUF=""
 
     if (( _WT_RAN_CMD )) && [[ "$WT_SUGGEST_ENABLED" == "1" ]] && [[ -n "${WEZTERM_PANE:-}" ]]; then
+        [[ -p "$_WT_NEXT_FIFO" ]] || _wt_init_next_fifo
         (( _WT_SEQ++ ))
         local cmd_clean="${_WT_LAST_CMD//$'\n'/ }"
         cmd_clean="${cmd_clean:0:240}"
@@ -129,6 +130,11 @@ _wt_next_fifo_cb() {
 }
 
 _wt_init_next_fifo() {
+    if [[ -n "$_WT_NEXT_FD" ]]; then
+        zle -F "$_WT_NEXT_FD" 2>/dev/null || true
+        { exec {_WT_NEXT_FD}<&-; } 2>/dev/null || true
+        _WT_NEXT_FD=""
+    fi
     rm -f "$_WT_NEXT_FIFO" 2>/dev/null || true
     if mkfifo -m 600 "$_WT_NEXT_FIFO" 2>/dev/null; then
         { exec {_WT_NEXT_FD}<>"$_WT_NEXT_FIFO"; } 2>/dev/null || _WT_NEXT_FD=""
@@ -327,8 +333,9 @@ bindkey '^[OF'  _wt_accept_full_or_forward
 bindkey '^[[1;3C' _wt_accept_word_or_forward
 bindkey '^[f'     _wt_accept_word_or_forward
 
-# 6. Cleanup per-PID transient files on shell exit
+# 6. Cleanup per-PID transient files on shell exit (ONLY in the top-level shell, never subshells!)
 _wt_zshexit() {
+    (( ZSH_SUBSHELL == 0 )) || return 0
     _wt_cancel_debounce
     if [[ -n "$_WT_NEXT_FD" ]]; then
         zle -F "$_WT_NEXT_FD" 2>/dev/null || true

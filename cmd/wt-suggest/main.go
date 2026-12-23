@@ -119,7 +119,7 @@ func vpnBlocked() bool {
 
 func cmdNext(args []string) error {
 	fs := flag.NewFlagSet("next", flag.ContinueOnError)
-	pid := fs.Int("pid", 0, "Zsh PID to signal via SIGUSR2")
+	pid := fs.Int("pid", 0, "Zsh PID for per-shell FIFO delivery")
 	pane := fs.String("pane", "0", "WezTerm pane ID")
 	cwd := fs.String("cwd", "", "Current working directory")
 	exitCode := fs.Int("exit", 0, "Last command exit code")
@@ -201,21 +201,12 @@ func cmdNext(args []string) error {
 
 	if *pid > 1 {
 		fifoPath := filepath.Join(runDir, fmt.Sprintf("next-%d.fifo", *pid))
-		// Open non-blocking write end of shell's permanent FIFO (instant zle -F wakeup, never blocks)
+		// Deliver exclusively via the shell's permanent FIFO (O_NONBLOCK so it never blocks).
+		// Never send SIGUSR2 or any other signal to the shell process — if the FIFO is absent
+		// or has no reader, silently drop the suggestion rather than risking terminating the tab.
 		if f, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0o600); err == nil {
 			_, _ = f.WriteString(suggestion + "\n")
 			_ = f.Close()
-		} else {
-			// Fallback to file + SIGUSR2 if FIFO is not present
-			outPath := filepath.Join(runDir, fmt.Sprintf("next-%d.txt", *pid))
-			tmpPath := outPath + ".tmp"
-			if err := os.WriteFile(tmpPath, []byte(suggestion+"\n"), 0o600); err != nil {
-				return err
-			}
-			if err := os.Rename(tmpPath, outPath); err != nil {
-				return err
-			}
-			_ = syscall.Kill(*pid, syscall.SIGUSR2)
 		}
 	} else {
 		fmt.Println(suggestion)
