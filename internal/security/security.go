@@ -109,10 +109,17 @@ func IsVPNActive() bool {
 }
 
 // RuntimeDir returns a user-private directory (0700) for transient IPC files.
+// Always prefers XDG_RUNTIME_DIR, then /run/user/<uid>, then /tmp so WezTerm,
+// wt-suggest, and Zsh agree on the exact same directory even without env vars.
 func RuntimeDir() (string, error) {
 	base := os.Getenv("XDG_RUNTIME_DIR")
 	if base == "" {
-		base = os.TempDir()
+		cand := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			base = cand
+		} else {
+			base = os.TempDir()
+		}
 	}
 	dir := filepath.Join(base, "wt-suggest")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
