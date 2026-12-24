@@ -16,10 +16,11 @@ import (
 	"github.com/cichcosta/wt-suggest/internal/filter"
 	"github.com/cichcosta/wt-suggest/internal/keyring"
 	"github.com/cichcosta/wt-suggest/internal/llm"
+	"github.com/cichcosta/wt-suggest/internal/localcomp"
 	"github.com/cichcosta/wt-suggest/internal/security"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -36,6 +37,10 @@ func main() {
 		err = cmdNext(args)
 	case "complete":
 		err = cmdComplete(args)
+	case "specs":
+		err = cmdSpecs(args)
+	case "completion":
+		err = cmdCompletion(args)
 	case "key":
 		err = cmdKey(args)
 	case "status":
@@ -59,15 +64,20 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`wt-suggest — Zero-RAM Warp-style automatic Next Command & inline parameter suggestions for WezTerm + Zsh
+	fmt.Println(`wt-suggest — Zero-RAM Warp-style automatic Next Command & universal inline CLI suggestions for WezTerm + Zsh
 
 Usage:
-  wt-suggest next     --pid <zsh_pid> --pane <pane_id> --cwd <dir> --exit <code> --cmd <last_cmd> --ctx <file> [--force]
-  wt-suggest complete --buffer <line> --cwd <dir> [--pane <pane_id>]
-  wt-suggest key      {set|rm|list} [groq|gemini|openrouter]
-  wt-suggest status
-  wt-suggest check    <sample text>
-  wt-suggest version`)
+  wt-suggest <command> [flags]
+
+Commands:
+  next        Predict the next runnable command from recent terminal output
+  complete    Generate an inline completion for a partial Zsh command buffer
+  specs       Inspect or clear locally cached CLI completion specs
+  completion  Generate shell completion script (zsh)
+  key         Manage encrypted API keys in GNOME Keyring (groq|gemini|openrouter)
+  status      Show local completion engines, optional Carapace status, LLM models, and VPN guardrail
+  check       Test VPN detection and secret redaction offline
+  version     Print wt-suggest version`)
 }
 
 func detectOSContext() string {
@@ -77,12 +87,12 @@ func detectOSContext() string {
 			if strings.HasPrefix(line, "PRETTY_NAME=") {
 				name := strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"`)
 				if name != "" {
-					return name + " (Wayland, Zsh, Homebrew, podman, git, rg, fd, bat)"
+					return name + " (Wayland, Zsh, mise, Homebrew, podman, git, rg, fd, bat)"
 				}
 			}
 		}
 	}
-	return "Linux (Wayland, Zsh, Homebrew, podman, git, rg, fd, bat)"
+	return "Linux (Wayland, Zsh, mise, Homebrew, podman, git, rg, fd, bat)"
 }
 
 func listDirShort(cwd string, limit int) string {
@@ -115,6 +125,17 @@ func vpnBlocked() bool {
 		return false
 	}
 	return security.IsVPNActive()
+}
+
+func superseded(pidFile, myPID string) bool {
+	if pidFile == "" {
+		return false
+	}
+	curBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(curBytes)) != myPID
 }
 
 func cmdNext(args []string) error {
@@ -219,8 +240,9 @@ func cmdComplete(args []string) error {
 	buffer := fs.String("buffer", "", "Current Zsh input buffer")
 	cwd := fs.String("cwd", "", "Current working directory")
 	pane := fs.String("pane", "0", "WezTerm pane ID")
-	delayMs := fs.Int("delay", 0, "Debounce delay in milliseconds before querying")
+	delayMs := fs.Int("delay", 0, "Debounce delay in milliseconds before cloud querying")
 	pidFile := fs.String("pidfile", "", "Optional debounce PID file (cancels prior pending worker)")
+	explain := fs.Bool("explain", false, "Print completion source on stderr for debugging")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -235,26 +257,56 @@ func cmdComplete(args []string) error {
 		_ = os.WriteFile(*pidFile, []byte(myPID), 0o600)
 	}
 
-	if *delayMs > 0 {
-		time.Sleep(time.Duration(*delayMs) * time.Millisecond)
-		// Abort immediately if a newer keystroke superseded us while sleeping.
-		if *pidFile != "" {
-			if curBytes, err := os.ReadFile(*pidFile); err == nil && strings.TrimSpace(string(curBytes)) != myPID {
-				return nil
-			}
-		}
-	}
-
 	buf := *buffer
 	if len(strings.TrimSpace(buf)) < 3 {
 		return nil
 	}
-	if vpnBlocked() {
-		return nil
-	}
-
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
+	}
+
+	// Stage 1 debounce: brief pause (<= 60 ms) before running fast Local-First CLI completion.
+	localDelay := *delayMs
+	if localDelay > 60 {
+		localDelay = 60
+	}
+	if localDelay > 0 {
+		time.Sleep(time.Duration(localDelay) * time.Millisecond)
+		if superseded(*pidFile, myPID) {
+			return nil
+		}
+	}
+
+	// Layers 1-3: Local-First universal CLI engine (native protocols -> optional carapace -> --help cache).
+	// Runs 100% offline with zero network traffic, so it works even while corporate VPN is active.
+	if os.Getenv("WT_DISABLE_LOCAL") != "1" {
+		localCtx, localCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		res := localcomp.Complete(localCtx, buf, *cwd)
+		localCancel()
+		if res.Line != "" && strings.HasPrefix(res.Line, buf) && len(res.Line) > len(buf) {
+			if superseded(*pidFile, myPID) {
+				return nil
+			}
+			if *explain {
+				fmt.Fprintf(os.Stderr, "[wt-suggest] source=%s\n", res.Source)
+			}
+			fmt.Println(res.Line)
+			return nil
+		}
+	}
+
+	// Stage 2 debounce: wait the remaining delay before making any cloud LLM API request.
+	remDelay := *delayMs - localDelay
+	if remDelay > 0 {
+		time.Sleep(time.Duration(remDelay) * time.Millisecond)
+		if superseded(*pidFile, myPID) {
+			return nil
+		}
+	}
+
+	// Layer 4: Cloud LLM fallback (paused automatically when VPN is active).
+	if vpnBlocked() {
+		return nil
 	}
 
 	sanitizedBuf, blocked := security.Sanitize(buf, 500)
@@ -280,6 +332,12 @@ func cmdComplete(args []string) error {
 		return nil
 	}
 
+	cliHints := localcomp.PromptHints(buf)
+	hintBlock := ""
+	if cliHints != "" {
+		hintBlock = "\nKnown real CLI options (prefer these over guessing): " + cliHints
+	}
+
 	sysPrompt := fmt.Sprintf(
 		"You are an inline terminal command/parameter autocompleter for %s. "+
 			"Complete the user's partial Zsh command with the most useful realistic flags, subcommands, or paths from the current directory. "+
@@ -289,22 +347,177 @@ func cmdComplete(args []string) error {
 	)
 
 	userPrompt := fmt.Sprintf(
-		"Working directory: %s\nFiles here: %s\nRecent screen context:\n%s\n\nPartial input (preserve prefix verbatim): %s",
-		*cwd, listDirShort(*cwd, 35), screenSnippet, buf,
+		"Working directory: %s\nFiles here: %s%s\nRecent screen context:\n%s\n\nPartial input (preserve prefix verbatim): %s",
+		*cwd, listDirShort(*cwd, 35), hintBlock, screenSnippet, buf,
 	)
 
 	client := llm.NewClient(5 * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 5500*time.Millisecond)
 	defer cancel()
 
-	cmd, _, err := client.Query(ctx, providers, sysPrompt, userPrompt)
+	cmd, provName, err := client.Query(ctx, providers, sysPrompt, userPrompt)
 	if err != nil || cmd == "" {
 		return nil
 	}
 
 	if strings.HasPrefix(cmd, buf) && len(cmd) > len(buf) {
+		if *explain {
+			fmt.Fprintf(os.Stderr, "[wt-suggest] source=llm:%s\n", provName)
+		}
 		fmt.Println(cmd)
 	}
+	return nil
+}
+
+func cmdSpecs(args []string) error {
+	action := "list"
+	if len(args) > 0 {
+		action = args[0]
+	}
+
+	switch action {
+	case "list":
+		dir, _ := localcomp.CacheDir()
+		items, err := localcomp.ListCachedSpecs()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("=== Cached CLI Specs (%s) ===\n", dir)
+		if len(items) == 0 {
+			fmt.Println("  (none yet — specs are cached automatically as you type)")
+			return nil
+		}
+		for _, it := range items {
+			proto := string(it.Protocol)
+			if proto == "" {
+				proto = "help-only"
+			}
+			fmt.Printf("  - %-18s protocol=%-11s subcommands=%-3d flags=%-3d (%s)\n",
+				it.Command, proto, it.SubCount, it.FlagCount, it.BinaryPath)
+		}
+		return nil
+
+	case "clear":
+		n, err := localcomp.ClearCachedSpecs()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[wt-suggest] Cleared %d cached spec file(s).\n", n)
+		return nil
+
+	case "inspect":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: wt-suggest specs inspect <command>")
+		}
+		spec, err := localcomp.InspectCommand(args[1])
+		if err != nil {
+			return fmt.Errorf("command '%s' not found in PATH", args[1])
+		}
+		fmt.Printf("Command:  %s\n", spec.Command)
+		fmt.Printf("Binary:   %s\n", spec.BinaryPath)
+		fmt.Printf("Protocol: %s\n", spec.Protocol)
+		if spec.Help != nil {
+			fmt.Printf("Subcommands (%d):", len(spec.Help.Subcommands))
+			for i, s := range spec.Help.Subcommands {
+				if i >= 12 {
+					fmt.Printf(" ...")
+					break
+				}
+				fmt.Printf(" %s", s.Value)
+			}
+			fmt.Println()
+			fmt.Printf("Flags (%d):", len(spec.Help.Flags))
+			for i, f := range spec.Help.Flags {
+				if i >= 12 {
+					fmt.Printf(" ...")
+					break
+				}
+				fmt.Printf(" %s", f.Value)
+			}
+			fmt.Println()
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("usage: wt-suggest specs {list|clear|inspect <cmd>}")
+	}
+}
+
+func cmdCompletion(args []string) error {
+	shell := "zsh"
+	if len(args) > 0 {
+		shell = args[0]
+	}
+	if shell != "zsh" {
+		return fmt.Errorf("unsupported shell '%s' (supported: zsh)", shell)
+	}
+	fmt.Print(`#compdef wt-suggest
+
+_wt-suggest() {
+  local -a commands key_actions specs_actions providers
+  commands=(
+    'status:Show active local engines, optional Carapace status, LLM models, and VPN guardrail'
+    'complete:Generate an inline completion for a partial command buffer'
+    'next:Predict the next runnable command from terminal output'
+    'specs:Inspect or clear locally cached CLI completion specs'
+    'completion:Generate shell completion script (zsh)'
+    'key:Manage encrypted API keys in GNOME Keyring'
+    'check:Test VPN detection and secret redaction offline'
+    'version:Print wt-suggest version'
+  )
+  key_actions=(
+    'set:Store an encrypted API key in GNOME Keyring'
+    'rm:Remove an API key from GNOME Keyring'
+    'list:List configured API key providers'
+  )
+  specs_actions=(
+    'list:List all locally cached CLI specs'
+    'inspect:Inspect detected protocol and parsed flags for a CLI'
+    'clear:Clear the local CLI spec cache'
+  )
+  providers=(groq gemini openrouter)
+
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+
+  case "$words[2]" in
+    key)
+      if (( CURRENT == 3 )); then
+        _describe 'action' key_actions
+      elif (( CURRENT == 4 )); then
+        _describe 'provider' providers
+      fi
+      ;;
+    specs)
+      if (( CURRENT == 3 )); then
+        _describe 'action' specs_actions
+      elif (( CURRENT == 4 )) && [[ "$words[3]" == "inspect" ]]; then
+        _command_names -e
+      fi
+      ;;
+    completion)
+      (( CURRENT == 3 )) && _values 'shell' zsh
+      ;;
+    complete)
+      _arguments \
+        '--buffer[Partial command line]:buffer:' \
+        '--cwd[Working directory]:dir:_directories' \
+        '--pane[WezTerm pane ID]:pane:' \
+        '--delay[Debounce delay in ms]:ms:' \
+        '--pidfile[Debounce PID file]:file:_files' \
+        '--explain[Print completion source on stderr]'
+      ;;
+  esac
+}
+
+if [ "$funcstack[1]" = "_wt-suggest" ]; then
+  _wt-suggest "$@"
+else
+  compdef _wt-suggest wt-suggest
+fi
+`)
 	return nil
 }
 
@@ -389,7 +602,7 @@ func cmdStatus() error {
 		if os.Getenv("WT_ALLOW_VPN") == "1" {
 			vpnState = "ACTIVE (WT_ALLOW_VPN=1 override ON — secret redaction active)"
 		} else {
-			vpnState = "ACTIVE -> cloud paused automatically for security"
+			vpnState = "ACTIVE -> cloud paused (local CLI engine remains active)"
 		}
 	}
 
@@ -404,24 +617,48 @@ func cmdStatus() error {
 		activeFast = fmt.Sprintf("%s (%s)", fastProviders[0].Name, fastProviders[0].Model)
 	}
 
+	cara := localcomp.DetectCarapace()
+	caraStatus := fmt.Sprintf("not installed (optional — run install.sh --with-carapace for %s, 1,000+ CLI specs)", localcomp.HomologatedCarapaceVersion)
+	if cara.Disabled {
+		caraStatus = "disabled via WT_DISABLE_CARAPACE=1"
+	} else if cara.Installed && cara.Compatible {
+		caraStatus = fmt.Sprintf("ACTIVE (%s, %d completers, silent JSON mode)", cara.RawVersion, cara.CompleterCount)
+		if cara.Warning != "" {
+			caraStatus += " [WARN: " + cara.Warning + "]"
+		}
+	} else if cara.Installed {
+		caraStatus = fmt.Sprintf("SKIPPED (%s — %s)", cara.RawVersion, cara.Warning)
+	}
+
+	cachedCount := 0
+	if list, err := localcomp.ListCachedSpecs(); err == nil {
+		cachedCount = len(list)
+	}
+	cacheDir, _ := localcomp.CacheDir()
+
 	fmt.Printf("=== wt-suggest %s (Zero-RAM WezTerm + Zsh Engine) ===\n", version)
-	fmt.Printf("  Next Command Model:   %s\n", activeNext)
-	fmt.Printf("  Inline Params Model:  %s\n", activeFast)
-	fmt.Printf("  VPN Guardrail:        %s\n", vpnState)
-	fmt.Printf("  Keyring Providers:    groq=%v  gemini=%v  openrouter=%v\n",
+	fmt.Println("  Local Engine (offline & VPN-safe):")
+	fmt.Println("    1. Native Protocols:  usage-argv (mise), Cobra (__complete), Clap (COMPLETE=zsh)")
+	fmt.Printf("    2. Optional Carapace: %s\n", caraStatus)
+	fmt.Printf("    3. --help Spec Cache: %d cached CLI(s) (%s)\n", cachedCount, cacheDir)
+	fmt.Println("  Cloud AI Fallback:")
+	fmt.Printf("    Next Command Model:   %s\n", activeNext)
+	fmt.Printf("    Inline Params Model:  %s\n", activeFast)
+	fmt.Printf("    VPN Guardrail:        %s\n", vpnState)
+	fmt.Printf("    Keyring Providers:    groq=%v  gemini=%v  openrouter=%v\n",
 		keyring.Lookup("groq") != "",
 		keyring.Lookup("gemini") != "",
 		keyring.Lookup("openrouter") != "",
 	)
-	fmt.Println("  UX Controls:          automatic ghost-text -> Right Arrow (accept line) | Alt+Right (word)")
-	fmt.Println("  Commands:             wt-suggest key set groq | wt-suggest status | wt-vpn-allow on|off")
+	fmt.Println("  UX Controls:            automatic ghost-text -> Right Arrow (accept line) | Alt+Right (word)")
+	fmt.Println("  Commands:               wt-suggest status | wt-suggest specs list | wt-suggest key set gemini | wt-vpn-allow on|off")
 	return nil
 }
 
 func cmdCheck(args []string) error {
 	sample := strings.Join(args, " ")
 	if security.IsVPNActive() {
-		fmt.Println("VPN: ACTIVE (cloud paused by default)")
+		fmt.Println("VPN: ACTIVE (cloud paused by default; local CLI completion remains active)")
 	} else {
 		fmt.Println("VPN: inactive")
 	}
